@@ -9,6 +9,7 @@ from types import SimpleNamespace
 
 import cv2
 import matplotlib.pyplot as plt
+import moten
 import nibabel as nib
 import numpy as np
 import pandas as pd
@@ -18,7 +19,7 @@ from eyelinkio import read_edf
 from nilearn.image import clean_img, load_img
 from nilearn.interfaces.fmriprep import load_confounds
 from nilearn.signal import clean
-from scipy.ndimage import convolve, find_objects, median_filter
+from scipy.ndimage import convolve, find_objects, maximum_filter1d, median_filter
 from scipy.ndimage import label as label_regions
 from scipy.signal import savgol_filter
 from skimage.filters import apply_hysteresis_threshold
@@ -606,3 +607,70 @@ for clip_label in clip_labels:
         gabor_rows.append({"clip": clip_label, "volume": volume, **dict(zip(gabor_names, gabor_means[window].mean(0)))})
 # Table of the Gabor features, saved as TSV
 pd.DataFrame(gabor_rows).to_csv(data_path / "derivatives" / "gabor_features.tsv", sep="\t", index=False)
+
+# Cardinal minus oblique Gabor energy at each frequency
+gabor_table = pd.DataFrame(gabor_rows)
+cardinal_table = gabor_table[["clip", "volume"]].copy()
+for sf in [2, 4, 8, 16]:
+    cardinal = gabor_table[[f"sf{sf}_ori0", f"sf{sf}_ori90"]].mean(axis=1)
+    oblique = gabor_table[[f"sf{sf}_ori45", f"sf{sf}_ori135"]].mean(axis=1)
+    cardinal_table[f"cardinal_bias_sf{sf}"] = cardinal - oblique
+# Table of the cardinal bias features, saved as TSV
+cardinal_table.to_csv(data_path / "derivatives" / "gabor_cardinal_features.tsv", sep="\t", index=False)
+
+# Fraction of each frame covered by the character mask, mean per volume
+mask_fraction_rows = []
+for clip_label in clip_labels:
+    # Load the clip masks without the last frame
+    clip_masks = np.load(clip_path / f"{clip_label}_masks.npy")[:-1]
+    mask_fraction = clip_masks.mean(axis=(1, 2))
+    # Mean over each window of 120 frames (one volume)
+    for volume in range(len(clip_masks) // 120):
+        window = slice(volume * 120, (volume + 1) * 120)
+        mask_fraction_rows.append({"clip": clip_label, "volume": volume, "mask_fraction": mask_fraction[window].mean()})
+# Table of the mask fraction, saved as TSV
+pd.DataFrame(mask_fraction_rows).to_csv(data_path / "derivatives" / "mask_fraction_features.tsv", sep="\t", index=False)
+
+# Motion energy pyramid at the Gabor frame size and the video frame rate
+motion_pyramid = moten.pyramids.MotionEnergyPyramid(stimulus_vhsize=(gabor_h, gabor_w), stimulus_fps=60)
+motion_width = 40
+motion_edge = motion_width // 2
+# Spatial envelope of every motion filter, each summing to one
+motion_envelopes = np.zeros((len(motion_pyramid.filters), gabor_h * gabor_w), np.float32)
+for i in range(len(motion_pyramid.filters)):
+    spatial_sin, spatial_cos = motion_pyramid.get_filter_spatiotemporal_quadratures(i)[:2]
+    envelope = np.abs(spatial_sin) + np.abs(spatial_cos)
+    motion_envelopes[i] = (envelope / envelope.sum()).ravel()
+# Spatial and temporal frequency pair of every motion filter
+motion_pairs = [(f["spatial_freq"], f["temporal_freq"]) for f in motion_pyramid.filters]
+motion_pair_names = sorted(set(motion_pairs))
+motion_names = [f"sf{int(sf)}_tf{int(tf)}" for sf, tf in motion_pair_names]
+motion_pair_index = np.array([motion_pair_names.index(pair) for pair in motion_pairs])
+# Motion energy features for each volume of each masked clip
+motion_rows = []
+for clip_label in clip_labels:
+    # Load the clip without its last frame
+    clip_frames = np.load(clip_path / f"{clip_label}_frames.npy")[:-1]
+    clip_masks = np.load(clip_path / f"{clip_label}_masks.npy")[:-1]
+    # Greyscale frames and excluded areas shrunk to the filter size
+    grey = np.stack([cv2.resize(cv2.cvtColor(f, cv2.COLOR_BGR2GRAY), (gabor_w, gabor_h), interpolation=cv2.INTER_AREA) for f in clip_frames]) / 255
+    excluded = np.stack([cv2.resize(cv2.dilate(m.astype(np.uint8), exclusion_kernel).astype(np.float32), (gabor_w, gabor_h), interpolation=cv2.INTER_AREA) > 0.5 for m in clip_masks])
+    # Log energy of every filter at every frame
+    energy = motion_pyramid.project_stimulus(grey.astype(np.float32))
+    # Filters with little of their envelope on the excluded area during their whole time window
+    overlap = excluded.reshape(len(excluded), -1).astype(np.float32) @ motion_envelopes.T
+    kept = maximum_filter1d(overlap, motion_width, axis=0, mode="nearest") <= overlap_limit
+    # Mean energy of the kept filters of each frequency pair
+    sums = np.stack([(energy * kept)[:, motion_pair_index == p].sum(1) for p in range(len(motion_names))], axis=1)
+    counts = np.stack([kept[:, motion_pair_index == p].sum(1) for p in range(len(motion_names))], axis=1)
+    frame_means = sums / counts
+    # Frames whose time window runs past the clip ends are not valid
+    valid_frame = np.zeros(len(clip_frames), bool)
+    valid_frame[motion_edge:len(clip_frames) - motion_edge] = True
+    # Mean over the valid frames of each window of 120 frames (one volume)
+    for volume in range(len(clip_frames) // 120):
+        window = slice(volume * 120, (volume + 1) * 120)
+        valid = valid_frame[window] & (counts[window] > 0).all(1)
+        motion_rows.append({"clip": clip_label, "volume": volume, "n_frames": valid.sum(), **dict(zip(motion_names, frame_means[window][valid].mean(0)))})
+# Table of the motion energy features, saved as TSV
+pd.DataFrame(motion_rows).to_csv(data_path / "derivatives" / "motion_energy_features.tsv", sep="\t", index=False)
