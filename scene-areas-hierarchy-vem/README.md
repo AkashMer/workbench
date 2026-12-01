@@ -19,6 +19,8 @@ Steel, A. (2024). *Place memory parcels and localizer*. https://osf.io/xmhn7/
 
 ## Setup Instructions
 
+- Run `python scripts/feature_spaces.py` once from the project root.
+
 ### Notes
 
 - `explore.py` — personal scratchpad for data exploration, not part of the reproducible pipeline.
